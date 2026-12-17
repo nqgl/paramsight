@@ -107,6 +107,16 @@ class TypeRef(BaseModel):
 
     @classmethod
     def from_ga(cls, ga: Any, *, include_source: bool = True) -> Self:
+        return cls._from_ga(ga, include_source=include_source, seen_aliases=frozenset())
+
+    @classmethod
+    def _from_ga(
+        cls,
+        ga: Any,
+        *,
+        include_source: bool,
+        seen_aliases: frozenset[int],
+    ) -> Self:
         from paramsight.type_utils import get_args_robust, get_origin_robust
 
         ga, next_seen = expand_type_alias(ga, seen=seen_aliases)
