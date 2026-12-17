@@ -11,6 +11,7 @@ from typing import Any, Self, Union, override
 from pydantic import AliasChoices, BaseModel, Field
 
 from paramsight import get_args_at_base, takes_alias
+from paramsight._paramsight import expand_type_alias
 from paramsight.type_utils import get_origin_robust
 
 
@@ -108,6 +109,8 @@ class TypeRef(BaseModel):
     def from_ga(cls, ga: Any, *, include_source: bool = True) -> Self:
         from paramsight.type_utils import get_args_robust, get_origin_robust
 
+        ga, next_seen = expand_type_alias(ga, seen=seen_aliases)
+
         if ga is types.NoneType:
             return cls(
                 base=ObjRef[type](
@@ -133,7 +136,11 @@ class TypeRef(BaseModel):
                     types.UnionType, include_source=include_source
                 ),
                 params=tuple(
-                    cls.from_ga(arg_value, include_source=include_source)
+                    cls._from_ga(
+                        arg_value,
+                        include_source=include_source,
+                        seen_aliases=next_seen,
+                    )
                     for arg_value in args
                 ),
             )
@@ -141,7 +148,11 @@ class TypeRef(BaseModel):
         return cls(
             base=ObjRef[type].from_obj(base, include_source=include_source),
             params=tuple(
-                cls.from_ga(arg_value, include_source=include_source)
+                cls._from_ga(
+                    arg_value,
+                    include_source=include_source,
+                    seen_aliases=next_seen,
+                )
                 for arg_value in arg_values
             ),
         )

@@ -15,6 +15,7 @@ from pydantic_core import PydanticCustomError, SchemaSerializer, to_json
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
 from paramsight import get_args_at_base, takes_alias
+from paramsight._paramsight import expand_type_alias, unwrap_type_alias
 from paramsight.generic_restored_basemodel.typeref import TypeRef
 from paramsight.type_utils import (
     get_args_robust,
@@ -33,6 +34,8 @@ def _origin_issubclass(value: Any, base: Any) -> bool:
     list[str] as list[int] merely because both originate from list is unsafe.
     This is conservative validation, not a general-purpose subtype solver.
     """
+    value, _ = expand_type_alias(value)
+    base, _ = expand_type_alias(base)
     if value == base or base is Any:
         return True
     if isinstance(base, TypeVar):
@@ -57,7 +60,9 @@ def _origin_issubclass(value: Any, base: Any) -> bool:
                 projected = get_args_at_base(value, base_origin)
             except (TypeError, ValueError, KeyError):
                 return False
-            if projected != base_args:
+            if tuple(unwrap_type_alias(a) for a in projected) != tuple(
+                unwrap_type_alias(a) for a in base_args
+            ):
                 return False
         return True
     return False

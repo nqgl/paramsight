@@ -362,9 +362,24 @@ def _build_subs(
     return_bound_as_fallback: bool,
     subscripted: bool,
 ) -> dict[Any, Any]:
-    """Bind ``origin``'s type parameters to positional args, defaults, or (when
-    requested) bounds. Parameters with no resolution map to NoDefault so that
-    they propagate as the unresolved sentinel through nested aliases.
+    return _build_subs_for_params(
+        list(get_parameters(origin)),
+        args,
+        return_bound_as_fallback,
+        subscripted,
+    )
+
+
+def _build_subs_for_params(
+    params: list[Any],
+    args: tuple[Any, ...],
+    return_bound_as_fallback: bool,
+    subscripted: bool,
+) -> dict[Any, Any]:
+    """Bind ``params`` to positional args, defaults, or (when requested) bounds.
+
+    Parameters with no resolution map to NoDefault so that they propagate as
+    the unresolved sentinel through nested aliases.
 
     A ``TypeVarTuple`` (``*Ts``) is variadic: it absorbs the *middle* args, with
     the ordinary parameters before and after it binding around the absorbed run
@@ -378,7 +393,6 @@ def _build_subs(
     types: ``C[()]`` makes ``*Ts`` empty, but bare ``C`` leaves it *unresolved*.
     """
     subs: dict[Any, Any] = {}
-    params = list(get_parameters(origin))
 
     def bind_positional(p: Any, arg: Any) -> None:
         # A ParamSpec's arg is a *parameter list*, not an ordinary type form, so it
@@ -520,6 +534,89 @@ def _build_subs(
     for j in range(n_suffix):
         bind(params[tvt_idx + 1 + j], tvt_idx + n_absorbed + j, from_end=True)
     return subs
+
+
+def expand_type_alias(
+    value: Any, *, seen: frozenset[int] = frozenset()
+) -> tuple[Any, frozenset[int]]:
+    """Expand outermost bare or parameterized PEP 695 ``TypeAliasType`` forms.
+
+    Returns ``(expanded, updated_seen)`` so recursive callers can detect
+    indirect alias cycles (e.g. ``type Tree = int | list[Tree]``).
+    """
+    active = set(seen)
+    current = value
+    while True:
+        if isinstance(current, typing.TypeAliasType):
+            alias = current
+            args: tuple[Any, ...] = ()
+            subscripted = False
+        else:
+            raw_origin = typing.get_origin(current)
+            if not isinstance(raw_origin, typing.TypeAliasType):
+                return current, frozenset(active)
+            alias = raw_origin
+            args = get_args_robust(current)
+            subscripted = True
+
+        alias_id = id(alias)
+        if alias_id in active:
+            raise TypeError(
+                f"paramsight: recursive TypeAliasType {alias!r} cannot be expanded"
+            )
+        active.add(alias_id)
+
+        target = coerce_to_type_form(alias.__value__)
+        if alias.__type_params__:
+            subs = _build_subs_for_params(
+                list(alias.__type_params__),
+                args,
+                return_bound_as_fallback=False,
+                subscripted=subscripted,
+            )
+            if any(bound is _NODEFAULT for bound in subs.values()):
+                raise TypeError(
+                    f"paramsight: TypeAliasType {current!r} has unresolved "
+                    "type parameters"
+                )
+            expanded = _substitute_typevars(target, subs)
+            if expanded is _NODEFAULT:
+                raise TypeError(
+                    f"paramsight: TypeAliasType {current!r} has unresolved "
+                    "type parameters"
+                )
+            current = coerce_to_type_form(expanded)
+        else:
+            current = target
+
+
+def unwrap_type_alias(value: Any) -> Any:
+    """Recursively expand PEP 695 ``TypeAliasType`` forms throughout ``value``."""
+    return _unwrap_type_aliases(value, seen=frozenset())
+
+
+def _unwrap_type_aliases(value: Any, *, seen: frozenset[int]) -> Any:
+    expanded, next_seen = expand_type_alias(value, seen=seen)
+    if isinstance(expanded, UnionType) or typing.get_origin(expanded) in (
+        typing.Union,
+        UnionType,
+    ):
+        args = get_args_robust(expanded)
+        new_args = tuple(_unwrap_type_aliases(a, seen=next_seen) for a in args)
+        if new_args == args:
+            return expanded
+        return reduce(operator.or_, new_args)
+    if is_generic_alias(expanded):
+        origin = get_origin_robust(expanded)
+        if origin is None:
+            return expanded
+        args = get_args_robust(expanded)
+        new_args = tuple(_unwrap_type_aliases(a, seen=next_seen) for a in args)
+        if new_args == args:
+            return expanded
+        subscript = new_args[0] if len(new_args) == 1 else new_args
+        return origin.__class_getitem__(subscript)  # type: ignore[attr-defined]
+    return expanded
 
 
 def _resolve(
