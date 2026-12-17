@@ -541,8 +541,10 @@ def expand_type_alias(
 ) -> tuple[Any, frozenset[int]]:
     """Expand outermost bare or parameterized PEP 695 ``TypeAliasType`` forms.
 
-    Returns ``(expanded, updated_seen)`` so recursive callers can detect
-    indirect alias cycles (e.g. ``type Tree = int | list[Tree]``).
+    Arguments of a parameterized alias are expanded under the caller's ``seen``
+    set before recording the alias itself, so finite nesting such as
+    ``Items[Items[int]]`` succeeds while recursive declarations like
+    ``type Tree = int | list[Tree]`` raise ``TypeError``.
     """
     active = set(seen)
     current = value
@@ -556,7 +558,11 @@ def expand_type_alias(
             if not isinstance(raw_origin, typing.TypeAliasType):
                 return current, frozenset(active)
             alias = raw_origin
-            args = get_args_robust(current)
+            caller_seen = frozenset(active)
+            args = tuple(
+                _unwrap_type_aliases(a, seen=caller_seen)
+                for a in get_args_robust(current)
+            )
             subscripted = True
 
         alias_id = id(alias)
@@ -597,7 +603,8 @@ def unwrap_type_alias(value: Any) -> Any:
 
 def _unwrap_type_aliases(value: Any, *, seen: frozenset[int]) -> Any:
     expanded, next_seen = expand_type_alias(value, seen=seen)
-    if isinstance(expanded, UnionType) or typing.get_origin(expanded) in (
+    raw_origin = typing.get_origin(expanded)
+    if isinstance(expanded, UnionType) or raw_origin in (
         typing.Union,
         UnionType,
     ):
@@ -606,6 +613,8 @@ def _unwrap_type_aliases(value: Any, *, seen: frozenset[int]) -> Any:
         if new_args == args:
             return expanded
         return reduce(operator.or_, new_args)
+    if raw_origin is not None and not isinstance(raw_origin, type):
+        return expanded
     if is_generic_alias(expanded):
         origin = get_origin_robust(expanded)
         if origin is None:

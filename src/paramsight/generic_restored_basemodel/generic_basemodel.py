@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from functools import lru_cache
+from contextvars import ContextVar
 from types import UnionType
 from typing import Any, ClassVar, TypeVar
 
@@ -11,7 +11,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from pydantic_core import PydanticCustomError, SchemaSerializer, to_json
+from pydantic_core import PydanticCustomError, to_json
 from pydantic_core.core_schema import SerializerFunctionWrapHandler
 
 from paramsight import get_args_at_base, takes_alias
@@ -68,34 +68,9 @@ def _origin_issubclass(value: Any, base: Any) -> bool:
     return False
 
 
-@lru_cache(maxsize=128)
-def _concrete_serializer(
-    model: type[BaseModel], schema_identity: int
-) -> SchemaSerializer:
-    """Serialize this model's schema, without recursively invoking its wrapper.
-
-    Only the root model's serializer is removed. Nested field schemas and their
-    serializers remain intact. The schema identity invalidates this bounded
-    cache after model_rebuild(), without mutating Pydantic's shared schema.
-    """
-
-    def unwrap(schema: Any) -> Any:
-        if not isinstance(schema, dict):
-            return schema
-        if schema.get("type") == "model":
-            if schema.get("cls") is not model:
-                return schema
-            result = schema.copy()
-            result.pop("serialization", None)
-            return result
-        result = schema.copy()
-        if "schema" in schema:
-            result["schema"] = unwrap(schema["schema"])
-        if "definitions" in schema:
-            result["definitions"] = [unwrap(item) for item in schema["definitions"]]
-        return result
-
-    return SchemaSerializer(unwrap(model.__pydantic_core_schema__))
+_ACTIVE_SERIALIZATIONS: ContextVar[frozenset[int]] = ContextVar(
+    "_ACTIVE_SERIALIZATIONS", default=frozenset()
+)
 
 
 class GenericBaseModel(BaseModel):
@@ -108,31 +83,38 @@ class GenericBaseModel(BaseModel):
 
     @model_serializer(mode="wrap")
     def _drop_empty_generic_type(
-        self, _handler: SerializerFunctionWrapHandler, info: SerializationInfo
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
     ) -> dict[str, Any]:
-        # A field annotated G[Base] may contain G[Derived]. Serialize using the
-        # concrete model's schema so its carried type and fields stay consistent.
-        # Unlike serialize_as_any=True, this does not broaden ordinary declared
-        # fields or disclose unrelated subclass-only fields.
-        serializer = _concrete_serializer(
-            type(self), id(type(self).__pydantic_core_schema__)
-        )
-        # Pydantic's SerializationInfo and serializer signatures disagree on
-        # mixed-key include/exclude masks. Forward its own masks intact.
-        selection: dict[str, Any] = {"include": info.include, "exclude": info.exclude}
-        data = serializer.to_python(
-            self,
-            **selection,
-            mode=info.mode,
-            by_alias=info.by_alias,
-            exclude_unset=info.exclude_unset,
-            exclude_defaults=info.exclude_defaults,
-            exclude_none=info.exclude_none,
-            exclude_computed_fields=info.exclude_computed_fields,
-            round_trip=info.round_trip,
-            context=info.context,
-            serialize_as_any=info.serialize_as_any,
-        )
+        # A field annotated G[Base] may contain G[Derived]. Re-enter through the
+        # concrete model's serializer once so carried type and fields stay
+        # consistent, then delegate to the inner handler on re-entry (avoiding
+        # recursion on self-referential models).
+        active = _ACTIVE_SERIALIZATIONS.get()
+        obj_id = id(self)
+        if obj_id in active:
+            data = handler(self)
+        else:
+            selection: dict[str, Any] = {
+                "include": info.include,
+                "exclude": info.exclude,
+            }
+            token = _ACTIVE_SERIALIZATIONS.set(active | {obj_id})
+            try:
+                data = type(self).__pydantic_serializer__.to_python(
+                    self,
+                    **selection,
+                    mode=info.mode,
+                    by_alias=info.by_alias,
+                    exclude_unset=info.exclude_unset,
+                    exclude_defaults=info.exclude_defaults,
+                    exclude_none=info.exclude_none,
+                    exclude_computed_fields=info.exclude_computed_fields,
+                    round_trip=info.round_trip,
+                    context=info.context,
+                    serialize_as_any=info.serialize_as_any,
+                )
+            finally:
+                _ACTIVE_SERIALIZATIONS.reset(token)
         if isinstance(data, dict) and not data.get(self._GENERIC_KEY):
             data.pop(self._GENERIC_KEY, None)
         return data
